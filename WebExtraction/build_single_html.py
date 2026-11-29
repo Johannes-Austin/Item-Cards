@@ -101,9 +101,11 @@ def personal_key(passphrase, salt, iterations):
     return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iterations, dklen=32)
 
 
-def encrypt_personal(csv_text, passphrase, item_count):
+def encrypt_personal(csv_text, passphrase, item_count, salt=None):
+    """A fresh IV every time; the salt is reused when given, so the key stays the same and browsers that
+    unlocked an earlier build (they remember the key) still open the new one by themselves"""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM   # only needed when there are personal items
-    salt, iv = os.urandom(16), os.urandom(12)
+    salt, iv = salt or os.urandom(16), os.urandom(12)
     data = AESGCM(personal_key(passphrase, salt, PERSONAL_ITERATIONS)).encrypt(iv, gzip.compress(csv_text.encode("utf-8")), None)
     b64 = lambda raw: base64.b64encode(raw).decode("ascii")
     return {"v": 1, "iterations": PERSONAL_ITERATIONS, "salt": b64(salt), "iv": b64(iv), "count": item_count, "data": b64(data)}
@@ -114,6 +116,20 @@ def decrypt_personal(payload, passphrase):
     raw = lambda name: base64.b64decode(payload[name])
     key = personal_key(passphrase, raw("salt"), payload["iterations"])
     return gzip.decompress(AESGCM(key).decrypt(raw("iv"), raw("data"), None)).decode("utf-8")
+
+
+def previous_salt(out_path, pattern, passphrase):
+    """The salt of the personal items already in index.html, if that copy opens with this passphrase (else None)"""
+    try:
+        with open(out_path, "r", encoding="utf-8") as f:
+            match = pattern.search(f.read())
+        payload = json.loads(match.group(2)) if match else None
+        if not payload or payload.get("iterations") != PERSONAL_ITERATIONS:
+            return None
+        decrypt_personal(payload, passphrase)   # raises if the passphrase changed
+        return base64.b64decode(payload["salt"])
+    except Exception:
+        return None
 
 
 def ask_passphrase():
@@ -191,7 +207,8 @@ def main():
             csv_text, encoding, item_count = check_csv(args.personal_csv)
             csv_text, priced = with_prices(csv_text, args.personal_csv)
             personal_text = csv_text
-            personal = encrypt_personal(csv_text, passphrase, item_count)
+            salt = previous_salt(args.out, personal_pattern, passphrase)
+            personal = encrypt_personal(csv_text, passphrase, item_count, salt)
             personal_note = f"Embedded {item_count} personal items ({priced} priced) from {args.personal_csv}, encrypted."
     if personal is None and os.path.exists(args.out):
         with open(args.out, "r", encoding="utf-8") as f:
